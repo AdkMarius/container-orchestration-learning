@@ -1,3 +1,6 @@
+// Realized by watching the video of "Liz Rice - Containers from scratch"
+// https://www.youtube.com/watch?v=oSlheqvaRso
+
 package main
 
 import (
