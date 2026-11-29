@@ -161,3 +161,66 @@ Docker is donating its container format and runtime, runC, to the OCI to serve a
 | `containerd` | **High-level runtime** | Pulls and stores images, prepares the filesystem (snapshots), manages the **lifecycle**: create, start, stop, pause, delete. Its own API is gRPC. |
 | `containerd-shim-runc-v2` | Shim | One per container. It is the container's parent process, keeps stdio and the exit code, and lets the container survive a restart of containerd or dockerd |
 | `runc` | **Low-level runtime** (OCI runtime) | Reads an OCI *bundle* (`config.json` + rootfs), creates the namespaces and cgroups, runs the process, **then exits** |
+
+## Commands
+
+> Run them **inside the VM** (`vagrant ssh`): a container shares the kernel of the machine running `dockerd`.
+
+### Which machine / kernel am I on?
+
+```bash
+hostname                                         # show or set the system's host name
+uname -r                                         # host kernel
+docker run --rm alpine uname -r                  # same kernel as the host running dockerd
+docker info --format '{{.Name}} {{.KernelVersion}}'
+docker context ls                                # is docker pointing at a remote daemon?
+```
+
+### Container → host process
+
+```bash
+docker run -d --name test --memory 256m --cpus 0.5 nginx
+PID=$(docker inspect -f '{{.State.Pid}}' test)   # host PID of the container's PID 1
+grep NSpid /proc/$PID/status                     # PID on the host and inside the container
+tr '\0' ' ' < /proc/$PID/cmdline                 # command being run
+sudo ls /proc/$PID/root/                         # the container's filesystem, seen from the host
+```
+
+### Namespaces
+
+```bash
+sudo ls -l /proc/$PID/ns                         # container namespaces (inode numbers)
+ls -l /proc/self/ns                              # my shell's namespaces: different inodes = isolated
+```
+
+### cgroup (v2)
+
+```bash
+cat /proc/$PID/cgroup                            # 0::/system.slice/docker-<id>.scope
+CG=/sys/fs/cgroup$(cut -d: -f3 /proc/$PID/cgroup)
+cat $CG/memory.max                               # --memory limit (bytes)
+cat $CG/memory.current                           # current memory usage
+cat $CG/cpu.max                                  # "50000 100000" = --cpus 0.5
+cat $CG/pids.max                                 # --pids-limit
+cat $CG/cgroup.procs                             # every PID in the container
+systemd-cgls                                     # cgroup tree
+systemd-cgtop                                    # live usage per cgroup
+```
+
+### Runtime chain (dockerd → containerd → shim → runc)
+
+```bash
+docker run -d alpine sleep 300
+ps -ef --forest | grep -B2 "sleep 300"           # containerd-shim is the container's parent (runc has exited)
+ps -ef | grep -E 'dockerd|containerd' | grep -v grep
+sudo ctr -n moby containers ls                   # query containerd directly ("moby" = Docker's namespace)
+docker info --format '{{.DefaultRuntime}}'       # runc
+```
+
+### Cleanup
+
+```bash
+docker rm -f test
+docker image prune                               # remove dangling images
+docker system df                                 # disk usage
+```
