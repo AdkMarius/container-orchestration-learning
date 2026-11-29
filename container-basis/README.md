@@ -162,9 +162,69 @@ Docker is donating its container format and runtime, runC, to the OCI to serve a
 | `containerd-shim-runc-v2` | Shim | One per container. It is the container's parent process, keeps stdio and the exit code, and lets the container survive a restart of containerd or dockerd |
 | `runc` | **Low-level runtime** (OCI runtime) | Reads an OCI *bundle* (`config.json` + rootfs), creates the namespaces and cgroups, runs the process, **then exits** |
 
+## Docker basics
+
+### Why Docker?
+
+- Every app needs a set of services and libraries, which can be **incompatible** with each other (versions, dependencies) and differ between dev / test / staging / prod.
+- Docker runs each app **with its dependencies** in an isolated environment: a **container**.
+- Docker is **not a hypervisor**: it creates no OS per container and reuses the host's Linux kernel → light (MB), starts in under a second.
+- **Docker Hub** (hub.docker.com) is the public registry of ready-made images (`mongo`, `mysql`, `redis`, `wordpress`…).
+- **Image** = read-only template; **container** = a running instance of an image with its own writable layer. You build your own images with a **Dockerfile**, which replaces a written deployment guide.
+
+### Container lifecycle
+
+- `docker run` = pull the image if missing + create + start. Each `run` creates a **new** container.
+- A stopped container is not deleted (`docker ps -a`) until `docker rm`.
+- A container lives **as long as its main process**: `docker run ubuntu` exits immediately because bash has no terminal and nothing to do. A container is meant to run one task/service, not to stay up like a VM.
+
+### Attached / detached / interactive
+
+- By default `run` is **attached** (output in your terminal); `-d` runs it **detached** in the background.
+- Containers write to stdout but don't read stdin unless you pass `-i` (keep stdin open) and `-t` (allocate a terminal) → `-it`.
+
+### Ports
+
+- Reaching a container by its IP is impractical: the IP changes and is only reachable from the host.
+- `-p host_port:container_port` publishes the service on the host. You can run several instances on different host ports.
+
+### Storage and volumes
+
+- Every change made inside a container lives in its writable layer and **disappears with the container**. The next container starts clean from the image.
+- To persist data (e.g. `/var/lib/mysql`), mount a directory from outside: `-v host_path:container_path` (bind mount) or `-v volume_name:container_path` (named volume, managed by Docker).
+
+### Environment variables
+
+- Configure a container without rebuilding the image: `-e KEY=value`. The app reads it with `System.getenv("KEY")` (Java) or `getenv('KEY')` (PHP).
+
+### Networks
+
+| Mode | Option | Behaviour |
+|---|---|---|
+| bridge (default) | *(none)* | Private network (172.17.0.0/16); reach the outside via NAT, publish ports with `-p` |
+| host | `--network host` | Shares the host's network stack: no isolation, no `-p` needed |
+| none | `--network none` | Loopback only, no network |
+
+- Containers on the same network can talk by IP, or **by container name** thanks to Docker's embedded DNS.
+- Name resolution only works on a **user-defined network** (`docker network create`). On the default `bridge`, containers only see each other by IP.
+
+### Outdated vs current
+
+Things you still find in old tutorials, and what to use today:
+
+| Outdated / wrong | Use instead |
+|---|---|
+| `--link c1:alias` to connect containers | Put both on the same network: `docker network create appnet` then `--network appnet`, and use the container name as hostname |
+| Embedded DNS "at `172.0.0.11`" | It's **`127.0.0.11`**, inside each container on a user-defined network |
+| `docker-compose` (v1, Python) | `docker compose` (v2, CLI plugin) |
+| `docker scan` | `docker scout cves <image>` |
+| Package `docker-engine` (old name) | `docker-ce` from Docker's official repository |
+| `mysql:5.7` and other end-of-life tags | A supported tag, e.g. `mysql:8.4`; always pin a version instead of `latest` |
+| `-v` for everything | Still works, but `--mount type=bind\|volume,src=...,dst=...` is more explicit and fails if the host path is missing instead of silently creating it |
+
 ## Commands
 
-> Run them **inside the VM** (`vagrant ssh`): a container shares the kernel of the machine running `dockerd`.
+> A container shares the kernel of the machine running `dockerd`.
 
 ### Which machine / kernel am I on?
 
@@ -215,6 +275,68 @@ ps -ef --forest | grep -B2 "sleep 300"           # containerd-shim is the contai
 ps -ef | grep -E 'dockerd|containerd' | grep -v grep
 sudo ctr -n moby containers ls                   # query containerd directly ("moby" = Docker's namespace)
 docker info --format '{{.DefaultRuntime}}'       # runc
+```
+
+### Everyday commands
+
+```bash
+# Images
+docker pull nginx                                # download an image
+docker images                                    # local images (= docker image ls)
+docker rmi <image>                               # delete an image
+
+# Lifecycle
+docker run nginx                                 # attached: Ctrl+C stops it
+docker run -d --name web nginx                   # detached, with a name
+docker ps                                        # running containers
+docker ps -a                                     # all containers, stopped included
+docker stop web                                  # stop (container still exists)
+docker start web                                 # restart the same container
+docker rm web                                    # delete (docker rm -f = stop + delete)
+docker run --rm alpine echo hi                   # delete automatically on exit
+
+# Interact
+docker run -it ubuntu bash                       # interactive shell (exit = container stops)
+docker exec -it web bash                         # shell in an already running container
+docker attach web                                # reattach to the main process's stdout
+docker logs -f web                               # container output
+docker inspect web                               # full JSON config (IP, mounts, env...)
+
+# Ports
+docker run -d -p 8089:80 nginx                   # http://192.168.56.11:8089 from the laptop
+
+# Volumes
+docker run --rm -v /srv/docker_data:/data alpine ls /data           # bind mount
+docker volume create mysql_data
+docker run -d -v mysql_data:/var/lib/mysql -e MYSQL_ROOT_PASSWORD=root mysql:8.4   # named volume
+
+# Environment variables
+docker run -e USER_MYSQL=root myWebApp
+
+# Networks
+docker run --network none alpine ip a            # loopback only
+docker run --network host nginx                  # host network stack
+docker network ls
+docker network create appnet                     # user-defined bridge → DNS by name
+```
+
+### Example: MySQL + Apache on a shared network
+
+```bash
+docker network create appnet
+
+docker run -d --name mysql_c1 --network appnet \
+  -v /srv/docker_data/mysql:/var/lib/mysql \
+  -e MYSQL_ROOT_PASSWORD=mypassword mysql:8.4
+
+docker exec -it mysql_c1 mysql -uroot -p         # then: CREATE DATABASE test_db; SHOW DATABASES;
+
+docker stop mysql_c1 && docker rm mysql_c1       # data stays in /srv/docker_data/mysql
+# re-run the same docker run → test_db is still there
+
+docker run -d --name apache_c2 --network appnet -p 80:80 \
+  -v /srv/docker_data/php:/var/www/html php:8.3-apache
+# PHP code reaches the DB with host "mysql_c1" (replaces the deprecated --link)
 ```
 
 ### Cleanup
