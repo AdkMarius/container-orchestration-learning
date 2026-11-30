@@ -326,6 +326,53 @@ systemd-cgls                                     # cgroup tree
 systemd-cgtop                                    # live usage per cgroup
 ```
 
+#### Reading `cpu.max`
+
+`cpu.max` holds **two numbers in microseconds**: `QUOTA PERIOD`.
+
+```
+200000 100000
+  │       └─ period: 100 000 µs = 100 ms
+  └───────── quota:  200 000 µs = 200 ms
+```
+
+Meaning: **in every 100 ms slice, the container's processes may use 200 ms of CPU time in total.** Using 200 ms of CPU in 100 ms of real time is only possible by running on **several cores at once**, so this is the equivalent of **2 CPUs at 100 %**.
+
+**Number of CPUs = quota ÷ period.**
+
+| Docker option | `cpu.max` | Meaning |
+|---|---|---|
+| *(no limit)* | `max 100000` | No quota: the container can use everything |
+| `--cpus 0.5` | `50000 100000` | Half a CPU |
+| `--cpus 1` | `100000 100000` | 1 CPU |
+| `--cpus 2` | `200000 100000` | 2 CPUs |
+
+What it does **not** mean:
+
+- **The container is not pinned to 2 specific cores.** It can run on every core of the host, but its **total** usage is capped at 2 CPUs. Pinning to specific cores is `--cpuset-cpus 0,1`, which sets another file: `cpuset.cpus`.
+- **It's not a reservation.** On a busy host the container can get less. The quota is a **maximum**.
+
+**Throttling:** when the processes have used their 200 ms before the 100 ms slice ends, the kernel **pauses** them until the next slice. `cpu.stat` shows it:
+
+```bash
+cat $CG/cpu.stat
+# nr_periods 1520        ← 100 ms slices elapsed
+# nr_throttled 37        ← slices in which the container was paused
+# throttled_usec 912345  ← total time spent paused (µs)
+```
+
+If `nr_throttled` keeps climbing, the app is being slowed down by the limit: a classic cause of slowness in a container.
+
+```bash
+# Try it: 4 busy loops, but capped at 2 CPUs
+docker run -d --name burn --cpus 2 alpine sh -c 'for i in 1 2 3 4; do yes > /dev/null & done; wait'
+docker stats --no-stream burn      # CPU % ≈ 200 % (100 % = 1 core), not 400 %
+CG=/sys/fs/cgroup$(cut -d: -f3 /proc/$(docker inspect -f '{{.State.Pid}}' burn)/cgroup)
+cat $CG/cpu.max                    # 200000 100000
+cat $CG/cpu.stat                   # nr_throttled increases
+docker rm -f burn
+```
+
 ### Runtime chain (dockerd → containerd → shim → runc)
 
 ```bash
