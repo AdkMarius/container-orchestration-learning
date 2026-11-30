@@ -183,6 +183,20 @@ Docker is donating its container format and runtime, runC, to the OCI to serve a
 - By default `run` is **attached** (output in your terminal); `-d` runs it **detached** in the background.
 - Containers write to stdout but don't read stdin unless you pass `-i` (keep stdin open) and `-t` (allocate a terminal) → `-it`.
 
+### `docker run` vs `docker exec`
+
+| | `docker run IMAGE CMD` | `docker exec CONTAINER CMD` |
+|---|---|---|
+| Creates | A **new** container from an image | Nothing: runs an **extra process** in an existing container |
+| Container must be running | No | **Yes** (`is not running` error otherwise) |
+| When the command ends | The container stops (it was its main process) | Only that process ends, the container keeps running |
+| Typical use | Start a service or a one-off task | Debug, inspect, run an admin command (`mysql`, `mongosh`…) |
+
+- **Which shell?** `bash` exists in Debian/Ubuntu-based images; Alpine and BusyBox images only have **`sh`** (`docker exec -it web sh`). `exec: "bash": executable file not found` means there is no bash: use `sh`.
+- **`-it` only for interactive sessions.** A one-shot command doesn't need it: `docker exec web ls /usr/share/nginx/html`.
+- **Redirections run on *your* side**: `docker exec web echo hi > /tmp/f` writes `/tmp/f` on the **host**. To redirect inside the container, wrap it in a shell: `docker exec web sh -c 'echo hi > /tmp/f'`.
+- **Changes made with `exec` live in the container's writable layer**: they survive `stop`/`start`, but are **lost on `docker rm`**, and a new container from the same image won't have them. To keep files, use a volume or bind mount; to ship them, put them in the image (Dockerfile).
+
 ### Ports
 
 - Reaching a container by its IP is impractical: the IP changes and is only reachable from the host.
@@ -196,6 +210,49 @@ Docker is donating its container format and runtime, runC, to the OCI to serve a
 ### Environment variables
 
 - Configure a container without rebuilding the image: `-e KEY=value`. The app reads it with `System.getenv("KEY")` (Java) or `getenv('KEY')` (PHP).
+- **Official images are configured this way**, and each image documents its own variables on its Docker Hub page (section *Environment Variables*): e.g. `MONGO_INITDB_ROOT_USERNAME` for `mongo`, `MYSQL_ROOT_PASSWORD` for `mysql`, `ME_CONFIG_MONGODB_SERVER` for `mongo-express`. Read that page first instead of guessing.
+- `--env-file .env` loads many variables from a file (one `KEY=value` per line), which keeps passwords out of your shell history.
+
+> [!WARNING]
+> **`*_INITDB_*` / `*_ROOT_PASSWORD` variables only work on the first start, with an empty data directory.** Database images (mongo, mysql, postgres…) use them to create the user when they initialise `/data/db` or `/var/lib/mysql`. If the volume already contains a database (e.g. a volume name reused from another project), they are **silently ignored**: the user doesn't exist and clients fail with `Authentication failed`. Use a new volume, or delete the old one (data lost), to re-initialise.
+
+### Restart policies and startup order
+
+`--restart` tells the daemon what to do when the container's main process exits, or when the daemon/host restarts:
+
+| Policy | Restarts the container… |
+|---|---|
+| `no` (default) | Never |
+| `on-failure[:N]` | Only if it exits with a non-zero code (at most N times) |
+| `always` | Always, and at daemon start, even if you stopped it by hand before a reboot |
+| `unless-stopped` | Always, except if you stopped it yourself |
+
+```bash
+docker run -d --restart unless-stopped --name db mongo
+docker update --restart no db          # change it on an existing container
+```
+
+**Startup order:** a client container (web app, admin UI) often starts faster than its database. If it can't connect at startup, it may exit or keep failing. Options:
+
+- Start the database first and wait until it's ready (`docker logs -f db`), then start the client; or simply `docker start` the client again.
+- Give the client a restart policy (`on-failure`, `unless-stopped`) so it retries.
+- In Compose, `depends_on` alone only waits for the container to be **started**, not **ready**. Add a `healthcheck` to the database and `condition: service_healthy`:
+
+```yaml
+services:
+  db:
+    image: mongo:7
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      retries: 5
+  admin:
+    image: mongo-express
+    depends_on:
+      db:
+        condition: service_healthy     # wait until the healthcheck passes
+    restart: unless-stopped
+```
 
 ### Networks
 
@@ -214,12 +271,14 @@ Things you still find in old tutorials, and what to use today:
 
 | Outdated / wrong | Use instead |
 |---|---|
-| `--link c1:alias` to connect containers | Put both on the same network: `docker network create appnet` then `--network appnet`, and use the container name as hostname |
+| `--link c1:alias` to connect containers (legacy, default bridge only) | Put both on the same network: `docker network create appnet` then `--network appnet`, and use the container name as hostname |
 | Embedded DNS "at `172.0.0.11`" | It's **`127.0.0.11`**, inside each container on a user-defined network |
 | `docker-compose` (v1, Python) | `docker compose` (v2, CLI plugin) |
 | `docker scan` | `docker scout cves <image>` |
 | Package `docker-engine` (old name) | `docker-ce` from Docker's official repository |
 | `mysql:5.7` and other end-of-life tags | A supported tag, e.g. `mysql:8.4`; always pin a version instead of `latest` |
+| `mongo` shell (`docker exec -it db mongo`) | `mongosh` (the legacy `mongo` shell was removed from the images in MongoDB 6.0) |
+| `db.coll.insert(...)` in MongoDB | `insertOne(...)` / `insertMany(...)` (`insert` is deprecated) |
 | `-v` for everything | Still works, but `--mount type=bind\|volume,src=...,dst=...` is more explicit and fails if the host path is missing instead of silently creating it |
 
 ## Commands
@@ -290,6 +349,8 @@ docker run nginx                                 # attached: Ctrl+C stops it
 docker run -d --name web nginx                   # detached, with a name
 docker ps                                        # running containers
 docker ps -a                                     # all containers, stopped included
+docker ps -a --filter ancestor=nginx             # containers created from an image
+docker ps -a --filter status=exited              # stopped containers (crashed ones too)
 docker stop web                                  # stop (container still exists)
 docker start web                                 # restart the same container
 docker rm web                                    # delete (docker rm -f = stop + delete)
@@ -301,6 +362,14 @@ docker exec -it web bash                         # shell in an already running c
 docker attach web                                # reattach to the main process's stdout
 docker logs -f web                               # container output
 docker inspect web                               # full JSON config (IP, mounts, env...)
+docker exec web ls /usr/share/nginx/html         # one-shot command, no -it needed
+docker exec -it web sh                           # shell in Alpine/BusyBox images (no bash)
+docker exec web sh -c 'echo hi > /tmp/f'         # redirection inside the container
+docker cp ./index.html web:/usr/share/nginx/html/    # copy host → container
+docker cp web:/etc/nginx/nginx.conf .            # copy container → host
+docker restart web                               # stop + start
+docker top web                                   # processes running in the container
+docker stats --no-stream                         # CPU / memory / network per container
 
 # Ports
 docker run -d -p 8089:80 nginx                   # http://192.168.56.11:8089 from the laptop
@@ -343,9 +412,17 @@ docker run -d --name apache_c2 --network appnet -p 80:80 \
 
 ```bash
 docker rm -f test
-docker image prune                               # remove dangling images
+docker rm -v test                                # also delete its *anonymous* volumes (named ones are kept)
+docker container prune                           # remove all stopped containers
+docker image prune                               # remove dangling images (-a: every unused image)
+docker volume prune                              # remove unused volumes (anonymous only by default; -a: named too)
 docker system df                                 # disk usage
+docker system prune                              # stopped containers + unused networks + dangling images + build cache
 ```
+
+> [!CAUTION]
+> - `docker system prune -a` deletes **every image not used by a container**, so everything is downloaded again next time. Adding `--volumes` also deletes unused **anonymous** volumes.
+> - `docker volume prune -a` deletes unused **named** volumes too, e.g. a database volume whose container you just removed to recreate it. Run `docker volume ls` first: there is no undo.
 
 ## Storage
 
@@ -396,6 +473,8 @@ Volumes use `rprivate (recursive private) bind propagation`, and bind propagatio
 - **Missing volume**: if it doesn't exist, Docker creates it empty, with `-v` or `--mount`.
 - **Pre-population**: an **empty** volume mounted on a directory that already has files (e.g. `/usr/share/nginx/html`) gets those files copied into it, unless you set `volume-nocopy`. A **non-empty** volume hides what the image had at that path.
 - **`-v` vs `--mount`**: same result, but `--mount` is explicit (`key=value`, any order) and is **required** for driver options (`volume-opt`), mounting a subdirectory (`volume-subpath`) and Swarm services.
+- **Databases: mount the right path.** The data directory is given in the image's Docker Hub page: `/var/lib/mysql` (MySQL/MariaDB), `/var/lib/postgresql/data` (PostgreSQL ≤ 17), `/data/db` (MongoDB). Mount a named volume there, then `docker rm` + `docker run` with the same `-v` finds the data again.
+- **Images with a `VOLUME` instruction** (mysql, postgres, mongo…) get an **anonymous volume** if you don't mount anything there. The data is then not in the container layer, but in a volume with a random name that a new container won't reuse: it looks lost, and these volumes pile up (`docker volume ls`, `docker rm -v`, `docker volume prune`).
 - **Read-only**: `:ro` with `-v`, `readonly` with `--mount`. The same volume can be read-write in one container and read-only in another.
 - **Drivers**: `local` by default. The `local` driver can also mount NFS/CIFS, and plugins add other backends (SFTP, S3…) without changing the app.
 
@@ -463,6 +542,8 @@ Bind mounts are also available for builds: you can bind mount source code from t
   - `-v` silently **creates it as an empty directory** (owned by root). A typo in the path gives you an empty mount instead of an error.
   - `--mount` **fails** with `bind source path does not exist`, unless you add `bind-create-src`.
 - **Hides the container's content**: mounting over a non-empty directory hides what the image had there, and nothing is copied (unlike an empty volume). Mounting over the wrong path (e.g. `/usr`) can break the container.
+- **Live editing**: a change on the host is visible in the container immediately, without restart (e.g. edit an HTML file served by nginx and reload the page). That's the usual dev workflow.
+- **Prefer mounting a directory over a single file.** Many editors (vim, VS Code…) save by writing a new file and renaming it: a bind-mounted *file* keeps pointing to the old one, so the container doesn't see your edits until it restarts. A mounted *directory* doesn't have this problem.
 - **Read-write on the host by default**: the container can modify or delete host files, as root. Add `ro` / `readonly` unless the container really needs to write.
 - **Read-only is recursive** on kernel ≥ 5.12; control sub-mounts with `bind-recursive=enabled|disabled|writable|readonly` (`--mount` only).
 - **Paths are on the daemon's host**, not the client: with a remote daemon, or from your laptop to the VM, the path must exist on the machine running `dockerd`.
@@ -937,6 +1018,32 @@ docker network create -d bridge my-net          # -d bridge is the default drive
 docker run -d --name db --network my-net redis
 docker run --rm -it --network my-net busybox ping -c1 db   # resolved by name
 ```
+
+### Container-to-container communication in practice
+
+- A client reaches another container with **its name and its *container* port**: `mongo-db:27017`, `db:3306`, `http://api:8080`. The host port from `-p` plays no role inside a Docker network.
+- So **a database used only by other containers doesn't need `-p` at all**. Publish only what a human or an outside client must reach (e.g. the admin UI), and keep the database private to the network.
+- Both containers must be on the **same user-defined network**: create the network first, then pass `--network` to **every** container (or `docker network connect` it afterwards).
+
+```bash
+docker network create appnet
+docker run -d --name db  --network appnet mongo:7                   # no -p: only reachable inside appnet
+docker run -d --name web --network appnet -p 8080:8081 \
+  -e ME_CONFIG_MONGODB_SERVER=db mongo-express                       # client uses the name "db"
+
+# Test name resolution and connectivity from inside a container
+docker run --rm --network appnet busybox nslookup db                 # → IP of "db"
+docker run --rm --network appnet busybox ping -c2 db
+docker exec web getent hosts db                                      # works in most images (no ping needed)
+docker run --rm --network appnet nicolaka/netshoot nc -zv db 27017   # is the port open?
+
+docker network inspect appnet -f '{{range .Containers}}{{.Name}} {{.IPv4Address}}{{println}}{{end}}'
+```
+
+If the name doesn't resolve (`bad address`, `ENOTFOUND`, `getaddrinfo`): the two containers are not on the same user-defined network, or the name is misspelled. If it resolves but the connection is refused: the service isn't ready yet, or it listens on another port.
+
+> [!NOTE]
+> **How the deprecated `--link` worked:** `--link db` only wrote a line for `db` into the *client's* `/etc/hosts`, one direction only, on the default bridge, and the entry went stale if `db` was recreated with a new IP. User-defined networks replace it with real DNS that works in both directions and follows IP changes.
 
 ### Network drivers
 
