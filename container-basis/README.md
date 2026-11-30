@@ -909,3 +909,402 @@ docker info -f '{{ .Driver }}'                   # check it took effect
 > Re-read the warning above before restarting: after a driver change, **existing images and containers disappear from `docker images` / `docker ps -a`** until you switch back. On Docker Desktop and in rootless mode, this setting isn't supported or the table above doesn't apply.
 
 > [Full page: Storage drivers](https://docs.docker.com/engine/storage/drivers/) · [Select a storage driver](https://docs.docker.com/engine/storage/drivers/select-storage-driver/)
+
+## Networking Overview
+
+Container networking refers to the ability for containers to connect to and communicate with each other, and with non-Docker network services. Containers have networking enabled by default, and they can make outgoing connections. A container has no information about what kind of network it's attached to, or whether its network peers are also Docker containers. A container only sees a network interface with an IP address, a gateway, a routing table, DNS services, and other networking details.
+
+On Linux, a fresh Docker Engine has one built-in network, the **default bridge** (`bridge`, `docker0`, `172.17.0.0/16`). A container started without `--network` joins it and reaches the Internet through **NAT (masquerading)**, with nothing to configure:
+
+```bash
+docker run --rm -ti busybox ping -c1 docker.com
+```
+
+### Default bridge vs user-defined networks
+
+| | Default `bridge` | User-defined network (`docker network create`) |
+|---|---|---|
+| Reach other containers by IP | Yes | Yes |
+| Reach other containers **by name** | **No** | **Yes**, via the embedded DNS |
+| DNS used by containers | Copy of the host's `/etc/resolv.conf` | Docker's embedded DNS server `127.0.0.11` |
+| Isolation | Every container that didn't ask for a network ends up together | Only the containers you attached |
+| Attach / detach a running container | No | Yes (`docker network connect` / `disconnect`) |
+
+**Rule:** always create a network per application (Compose does it for you) instead of relying on the default bridge.
+
+```bash
+docker network create -d bridge my-net          # -d bridge is the default driver
+docker run -d --name db --network my-net redis
+docker run --rm -it --network my-net busybox ping -c1 db   # resolved by name
+```
+
+### Network drivers
+
+| Driver | What it does | Typical use |
+|---|---|---|
+| `bridge` | **Default.** Private virtual network on the host, NAT to the outside | Containers on a single host |
+| `host` | No network isolation: the container uses the host's network stack directly | Max network performance, or an app that must see the host's interfaces. `-p` is ignored |
+| `none` | Completely isolated: loopback only | Batch jobs that need no network, security |
+| `overlay` | Connects several Docker daemons together (Swarm) | Multi-host services (see Swarm lab) |
+| `ipvlan` | Containers get addresses on an **external** network / VLAN, sharing the host's MAC address | Integration with existing VLANs |
+| `macvlan` | Each container gets its **own MAC address** and appears as a physical device on the host's LAN | Legacy apps that expect to be directly on the LAN |
+
+Each driver has its own page with options: [bridge](https://docs.docker.com/engine/network/drivers/bridge/), [host](https://docs.docker.com/engine/network/drivers/host/), [none](https://docs.docker.com/engine/network/drivers/none/), [overlay](https://docs.docker.com/engine/network/drivers/overlay/), [ipvlan](https://docs.docker.com/engine/network/drivers/ipvlan/), [macvlan](https://docs.docker.com/engine/network/drivers/macvlan/). Windows containers use a different set of drivers.
+
+### Connecting a container to several networks
+
+A container can be on several networks at once, like a machine with several network cards. Example: a frontend on a network with Internet access **and** on an `--internal` network (no outside access) shared with its backend.
+
+- Traffic to an address on a network the container is attached to goes **directly** through that network; everything else goes through the **default gateway**.
+- Docker chooses that default gateway, and **the choice can change** when the container's connections change. To make it deterministic, give a network a higher **`gw-priority`** (default `0`; the highest wins).
+
+```bash
+docker network create frontend
+docker network create --internal backend         # no route to the outside
+docker run -d --name app --network frontend --network backend myapp   # --network can be repeated
+docker network connect anet2 app                 # attach a running container
+docker network disconnect anet2 app
+
+# Force "gwnet" to be the default gateway
+docker run --network name=gwnet,gw-priority=1 --network anet1 --name myctr myimage
+```
+
+### Sharing another container's network: `--network container:<name>`
+
+The new container **joins the network namespace** of an existing one: same interfaces, same IP, same `localhost`. That's how Kubernetes pods work (sidecars).
+
+```bash
+docker run -d --name redis redis --bind 127.0.0.1                 # listens on localhost only
+docker run --rm -it --network container:redis redis redis-cli -h 127.0.0.1   # reaches it via localhost
+```
+
+Since the network belongs to the other container, these flags are **not allowed** in this mode: `--add-host`, `--hostname`, `--dns`, `--dns-search`, `--dns-option`, `--mac-address`, `--publish`, `--publish-all`, `--expose`.
+
+### Published ports
+
+On a bridge network, a container's ports are reachable **from the host and from containers on the same network** only. To make a port reachable from outside the host (or from containers on other networks), **publish** it with `-p` / `--publish`:
+
+| Flag | Meaning |
+|---|---|
+| `-p 8080:80` | Host port 8080 (all interfaces, IPv4 and IPv6) → container port 80/tcp |
+| `-p 127.0.0.1:8080:80` | Only reachable from the host itself |
+| `-p 192.168.56.11:8080:80` | Only on that host IP |
+| `-p 8080:80/udp` | UDP instead of TCP |
+| `-p 8080:80/tcp -p 8080:80/udp` | Both TCP and UDP (e.g. DNS) |
+| `-p 127.0.0.1:8080:80 -p '[::1]:8080:80'` | Host only, on IPv4 **and** IPv6 loopback |
+| `-p 8000-8010:8000-8010` | A range of ports |
+| `-p 80` | Container port 80 → a random free host port |
+| `-P` | Publish every port declared with `EXPOSE` in the image, on random host ports |
+
+```bash
+docker port web                                  # show the mappings of a container
+```
+
+> [!WARNING]
+> - **`-p 8080:80` listens on all interfaces (`0.0.0.0` and `::`)**: the service is reachable by anyone who can reach the host. For a database or an admin UI, bind to `127.0.0.1`.
+> - **Docker writes its own firewall rules** (iptables/nftables): a published port is reachable even if your host firewall (`ufw`, `firewalld`) doesn't open it. Don't count on the host firewall to hide a published port; publish only what must be public.
+> - `EXPOSE` in a Dockerfile **publishes nothing**: it's documentation (and what `-P` uses).
+
+#### How port publishing works
+
+- By default, Docker **blocks** access to container ports that are not published (IPv4 and IPv6).
+- Publishing a port creates **firewall rules on the host** that do **NAT/PAT**: traffic arriving on `host:8080` is redirected to `container:80`.
+- In the other direction, **outgoing** connections from containers are **masqueraded**: the outside world sees the host's IP, not the container's.
+- If the host has IPv6 but the network is IPv4-only, a mapping without a host IP (`-p 8080:80`) still answers on the host's IPv6 addresses and forwards to the container's IPv4 (thanks to the userland proxy, on by default).
+
+> [!WARNING]
+> **Engine < 28.0:** a port published on `127.0.0.1` could still be reached by **other machines on the same LAN segment** (same switch), see [moby#45610](https://github.com/moby/moby/issues/45610). Since 28.0, `127.0.0.1` really means "this host only". Check your version with `docker version` before relying on it.
+
+#### Changing the default bind address
+
+The **bind address** is the host IP address a published port listens on. It's the optional first part of `-p`:
+
+```
+-p [HOST_IP:]HOST_PORT:CONTAINER_PORT
+     └─ bind address
+```
+
+When you don't write it, Docker uses the **default bind address**: out of the box, `0.0.0.0` and `::`, meaning **every** IPv4 and IPv6 address of the host.
+
+Example: a server with three addresses, `127.0.0.1` (loopback), `10.0.0.5` (private office LAN) and `203.0.113.20` (public Internet):
+
+| Flag | Listens on | Reachable from |
+|---|---|---|
+| `-p 8080:80` | `0.0.0.0:8080` and `[::]:8080` | Everyone: the server itself, the office LAN **and the Internet** |
+| `-p 10.0.0.5:8080:80` | `10.0.0.5:8080` | The office LAN (and the server itself through that IP) |
+| `-p 127.0.0.1:8080:80` | `127.0.0.1:8080` | Only processes running on the server (or through an SSH tunnel) |
+
+```bash
+docker run -d --name pub  -p 8080:80 nginx
+docker run -d --name priv -p 127.0.0.1:8081:80 nginx
+sudo ss -tlnp | grep -E ':808[01]'
+# 0.0.0.0:8080     ... docker-proxy
+# [::]:8080        ... docker-proxy
+# 127.0.0.1:8081   ... docker-proxy
+```
+
+The risk: with the default `0.0.0.0`, **forgetting the IP makes the port public**. A `-p 5432:5432` on a PostgreSQL container on that server exposes the database to the Internet, even if the server's firewall doesn't allow port 5432 (see the warning above).
+
+Instead of writing `127.0.0.1:` in every `-p`, make localhost the default so that `-p 8080:80` is private unless you give an explicit IP:
+
+| Scope | How |
+|---|---|
+| Default `bridge` | `"ip": "127.0.0.1"` in `/etc/docker/daemon.json` (or `dockerd --ip`), then restart |
+| One user-defined network | `docker network create -o "com.docker.network.bridge.host_binding_ipv4=127.0.0.1" mybridge` (an IPv6 address works too, despite the name) |
+| All user-defined bridge networks | `default-network-opts` in `daemon.json` (below) |
+
+**Step by step** (on the Docker host):
+
+1. **Edit the daemon config.** The file may not exist yet; if it does, keep its existing keys and add these ones:
+
+   ```bash
+   sudo cat /etc/docker/daemon.json
+   sudo nano /etc/docker/daemon.json
+   ```
+
+   ```json
+   {
+     "ip": "127.0.0.1",
+     "default-network-opts": {
+       "bridge": { "com.docker.network.bridge.host_binding_ipv4": "127.0.0.1" }
+     }
+   }
+   ```
+
+   `"ip"` covers the default `bridge` (a plain `docker run -p …`); `default-network-opts` covers user-defined bridge networks, **including the ones Compose creates**.
+
+2. **Validate, then restart.** An invalid `daemon.json` prevents the daemon from starting.
+
+   ```bash
+   sudo dockerd --validate --config-file /etc/docker/daemon.json   # "configuration OK"
+   sudo systemctl restart docker
+   sudo journalctl -u docker -n 20                                  # if it fails to start
+   ```
+
+3. **Recreate existing containers and networks.** The bind address is fixed when they're created, so the new default only applies to new ones:
+
+   ```bash
+   docker rm -f web && docker run -d --name web -p 8080:80 nginx    # containers
+   docker compose down && docker compose up -d                       # Compose project (recreates its network)
+   docker network rm my-net && docker network create my-net          # networks created by hand
+   ```
+
+4. **Check.**
+
+   ```bash
+   docker run -d --name t1 -p 8080:80 nginx
+   sudo ss -tlnp | grep 8080          # 127.0.0.1:8080 → private by default
+
+   docker run -d --name t2 -p 0.0.0.0:8081:80 nginx
+   sudo ss -tlnp | grep 8081          # 0.0.0.0:8081 → public because the IP is explicit
+   docker rm -f t1 t2
+   ```
+
+From then on, a port is public only if you write its IP: `-p 0.0.0.0:8080:80` or `-p 10.0.0.5:8080:80`.
+
+> [!NOTE]
+> - This has **no effect on Swarm services**: they are always published on `0.0.0.0`.
+> - Don't use it on a machine whose services you reach **from another computer** (e.g. a test VM or a home server you browse from your laptop): every `-p` would then need an explicit `0.0.0.0:` or LAN IP.
+
+#### Gateway modes: NAT or direct routing
+
+A bridge network's **gateway mode** decides how containers are reached from outside. It's set per network and per IP family with `-o com.docker.network.bridge.gateway_mode_ipv4=<mode>` / `gateway_mode_ipv6=<mode>`:
+
+| Mode | Incoming traffic | Outgoing traffic | When to use |
+|---|---|---|---|
+| `nat` (**default**) | Only published ports, through **host IP:host port** | Masqueraded behind the host IP | Almost always |
+| `routed` | Only published ports, reached **directly on the container's IP** (no NAT, the host port in `-p` is ignored) | Keeps the container's IP | IPv6 with public/routable addresses, when your routers have a route to the container subnet |
+| `nat-unprotected` | Like `nat`, but **every** container port is reachable by direct routing, with no filtering | Masqueraded | Only for compatibility with the old behaviour, avoid |
+| `isolated` | No IP on the bridge at all: even the host can't talk to the containers | None | Only with `--internal` networks, for full isolation |
+
+- **Direct routing** = a remote machine sends packets straight to the container's IP (via a static route or BGP pointing at the Docker host) instead of going through a host port.
+- By default, Docker **refuses** direct routing to container IPs from outside. To allow it: `"allow-direct-routing": true` in `daemon.json` (all bridge networks), or `-o com.docker.network.bridge.trusted_host_interfaces="eth3"` on one network (only through those host interfaces).
+- In `nat` mode, a port published on one specific host IP can still be reached through the host's **other** interfaces if IP forwarding is on and a remote machine routes to that IP. Don't treat "published on IP X" as a firewall.
+
+```bash
+# IPv6 routed (container reachable on its own public IPv6), IPv4 stays NAT
+docker network create --ipv6 --subnet 2001:db8::/64 -o com.docker.network.bridge.gateway_mode_ipv6=routed mynet
+docker run --network mynet -p 8080:80 myimage
+#   IPv4: host:8080 → container:80 (NAT)    IPv6: [container IP]:80 directly, no host port
+docker run --network mynet -p '[::]::80' myimage   # publish for IPv6 only
+```
+
+#### Outgoing traffic: masquerade or SNAT
+
+- **Masquerade** (default): outgoing packets take the address of whichever host interface they leave through.
+- Disable it on a user-defined bridge with `-o com.docker.network.bridge.enable_ip_masquerade=false` (then your network must route the container subnet).
+- Force a **fixed source address** (SNAT) with `-o com.docker.network.host_ipv4=<host IP>` / `com.docker.network.host_ipv6=<host IP>`; masquerade must stay enabled for this to apply.
+
+```bash
+docker port web                                   # host ↔ container port mappings
+docker inspect -f '{{json .NetworkSettings.Ports}}' web
+sudo ss -tlnp | grep 8080                         # what is listening on the host, and on which address
+```
+
+> [Full page: Port publishing and mapping](https://docs.docker.com/engine/network/port-publishing/)
+
+### IP addresses and hostname
+
+- A container gets **one IP per network** it's attached to, taken from that network's subnet. IPv4 is on by default (`--ipv4=false` disables it); IPv6 must be enabled per network with `--ipv6`.
+- Subnets are allocated **automatically** from the daemon's `default-address-pools`, avoiding ranges already used on the host. You can also set one explicitly.
+- `--ip` / `--ip6`: choose the container's address on a network (on a user-defined network with an explicit subnet).
+- **Hostname** = the container ID by default; change it with `--hostname`.
+- **Aliases**: extra DNS names for the container on a given network (`--network-alias` on `docker run`, `--alias` on `docker network connect`). Several containers can share an alias: DNS then returns all their IPs (simple round-robin).
+
+```bash
+docker network create --subnet 192.0.2.0/24 --gateway 192.0.2.1 mynet
+docker network create --ipv6 --subnet 192.0.2.0/24 --subnet 2001:db8::/64 dualnet
+docker network create --ipv6 --ipv4=false v6net                     # IPv6-only
+
+docker run -d --name web --network mynet --ip 192.0.2.10 --hostname web01 nginx
+docker run -d --network mynet --network-alias search elasticsearch:8.15.0
+docker network connect --alias api mynet other_container
+
+docker network inspect mynet                     # subnet, gateway, attached containers and their IPs
+```
+
+If Docker's ranges collide with your LAN or VPN (e.g. a `172.17.x.x` company network), change the pools in `/etc/docker/daemon.json`, then restart the daemon:
+
+```json
+{ "default-address-pools": [ { "base": "10.100.0.0/16", "size": 24 } ] }
+```
+
+`base` = range to allocate from, `size` = prefix length of each network: here 256 networks of 256 addresses.
+
+> [!NOTE]
+> **Docker 29.0+:** `--subnet` accepts an unspecified address (`--subnet 0.0.0.0/24`, `--subnet ::/56`) meaning "pick a free subnet of this size". Networks created this way **become unusable if you downgrade** below 29.0, until you recreate them.
+
+### DNS
+
+- **Default bridge**: the container gets a **copy of the host's `/etc/resolv.conf`**.
+- **User-defined networks**: the container uses Docker's **embedded DNS server at `127.0.0.11`**. It answers container names and aliases, and forwards everything else to the host's DNS servers. It has no IPv6 address, but `127.0.0.11` works even in IPv6-only containers. If an app needs an explicit DNS server address, give it `127.0.0.11`.
+- With several upstream servers, the embedded DNS asks them **in order** and stops at the first success **or `NXDOMAIN`** (on the default bridge, the behaviour depends on the container's resolver).
+
+| Flag (`docker run` / `create`) | Effect |
+|---|---|
+| `--dns 1.1.1.1` | Use this DNS server (repeatable). `--dns 127.0.0.1` means the *container's* own loopback |
+| `--dns-search example.com` | Search domain for short names (repeatable) |
+| `--dns-option ndots:2` | resolv.conf option |
+| `--hostname web01` | Container hostname |
+| `--add-host db.local:192.0.2.5` | Add a line to the container's `/etc/hosts` |
+| `--add-host host.docker.internal:host-gateway` | Name that resolves to the host (useful to reach a service running on the host) |
+
+The container's `/etc/hosts` contains its own hostname, `localhost` and a few standard entries. It does **not** inherit the host's `/etc/hosts`.
+
+```bash
+docker run --rm --network my-net busybox cat /etc/resolv.conf     # nameserver 127.0.0.11
+docker run --rm busybox cat /etc/resolv.conf                       # copy of the host's
+docker run --rm --dns 1.1.1.1 --add-host db.local:192.0.2.5 busybox sh -c 'cat /etc/resolv.conf /etc/hosts'
+```
+
+### Networking commands
+
+```bash
+docker network ls                                # list networks (bridge, host, none + yours)
+docker network create [-d driver] [--subnet ...] [--internal] name
+docker network inspect name                      # config + attached containers
+docker network connect / disconnect name ctr     # attach / detach a running container
+docker network rm name                           # fails if containers are still attached
+docker network prune                             # remove unused networks
+docker inspect -f '{{json .NetworkSettings.Networks}}' ctr   # networks and IPs of a container
+```
+
+> [Full page: Networking overview](https://docs.docker.com/engine/network/)
+
+### CA certificates (HTTPS-inspecting proxy)
+
+**The problem:** many companies use a proxy that **inspects HTTPS traffic** (a "man-in-the-middle" proxy). It decrypts each connection and re-encrypts it with a certificate signed by the **company's own root CA**. Anything that doesn't trust that CA fails with errors like `x509: certificate signed by unknown authority` or `SSL certificate problem: unable to get local issuer certificate`.
+
+Two different places must trust the CA, for two different reasons:
+
+| Where | What it fixes |
+|---|---|
+| **The host** (where `dockerd` runs) | `docker pull`, `docker push`, `docker login`, which are made by the daemon |
+| **The images / containers** | Everything the app does inside the container: `apt-get`, `pip`, `npm`, `curl`, API calls… |
+
+The two are independent: a container **does not** inherit the host's trusted CAs, because it has its own filesystem with its own CA bundle.
+
+> [!CAUTION]
+> A container that trusts a MITM CA lets whoever holds that CA's key read and alter its HTTPS traffic. If that key leaks, attackers can intercept data or impersonate any service. Only add a CA your security team provides, and keep images containing it **internal** (don't publish them on a public registry).
+
+#### On the host
+
+- **Docker Desktop (macOS / Windows):** add the CA to the OS trust store (Keychain Access → *System* → *Always Trust*; on Windows, `mmc.exe` → *Certificates (Local Computer)* → *Trusted Root Certification Authorities* → *Import*), then restart Docker Desktop.
+- **Linux:** add it to the distribution's trust store, then **restart the daemon**, which loads the system CAs at startup:
+
+```bash
+# Debian / Ubuntu
+sudo cp corp-ca.crt /usr/local/share/ca-certificates/
+sudo update-ca-certificates
+
+# RHEL / Rocky / Fedora
+sudo cp corp-ca.crt /etc/pki/ca-trust/source/anchors/
+sudo update-ca-trust
+
+sudo systemctl restart docker
+docker pull alpine                    # should now work through the proxy
+```
+
+#### In images (build time): the permanent fix
+
+Every container started from the image trusts the CA. The file **must end in `.crt`** and be in PEM format. Convert a DER certificate first: `openssl x509 -in cacert.der -inform DER -out corp-ca.crt`.
+
+```dockerfile
+# Debian / Ubuntu based images
+RUN apt-get update && apt-get install -y ca-certificates
+COPY corp-ca.crt /usr/local/share/ca-certificates/
+RUN update-ca-certificates
+```
+
+```dockerfile
+# Alpine based images
+RUN apk add --no-cache ca-certificates
+COPY corp-ca.crt /usr/local/share/ca-certificates/
+RUN update-ca-certificates
+```
+
+```dockerfile
+# RHEL / UBI / Fedora based images
+COPY corp-ca.crt /etc/pki/ca-trust/source/anchors/
+RUN update-ca-trust
+```
+
+> [!TIP]
+> Copy the CA **before** the first `RUN` that downloads anything (`apt-get install`, `pip install`…), otherwise that step fails behind the proxy. Installing `ca-certificates` itself usually works, because Debian/Ubuntu repositories are reached over plain HTTP by default, which the proxy doesn't break.
+
+#### In a running container (runtime): temporary fix
+
+Useful for testing or debugging, but **lost when the container is recreated**:
+
+```bash
+docker cp corp-ca.crt <container>:/tmp/
+docker exec -it <container> sh
+# inside the container (Debian/Ubuntu):
+apt-get update && apt-get install -y ca-certificates
+cp /tmp/corp-ca.crt /usr/local/share/ca-certificates/corp-ca.crt
+update-ca-certificates                # "1 added, 0 removed; done."
+curl https://example.com              # should work without -k
+```
+
+Without rebuilding, you can also bind-mount the host's whole CA bundle **read-only**, if host and container use the same layout (e.g. both Debian/Ubuntu):
+
+```bash
+docker run --rm -v /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro alpine/curl https://example.com
+```
+
+#### Languages that ignore the system store
+
+Some runtimes ship their own CA list, so updating the OS store isn't enough. Point them to the CA with an environment variable (`ENV` in the Dockerfile, or `-e` at run time):
+
+| Runtime | Setting |
+|---|---|
+| Node.js | `NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/corp-ca.crt` (added to Node's built-in list) |
+| Python `requests` / `pip` | `REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt`, `PIP_CERT=...` (*replaces* the bundle: point to the full system bundle, not just your CA) |
+| OpenSSL-based tools, Go, Ruby… | `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt` |
+| Java | Import into the JVM truststore: `keytool -importcert -cacerts -storepass changeit -noprompt -alias corp -file corp-ca.crt` |
+
+#### Not the same thing: private registry certificates
+
+To pull from a **private registry** using a self-signed or internal certificate (without a proxy), you don't need the system store: put its CA in `/etc/docker/certs.d/<registry-host>:<port>/ca.crt` on the host. Docker picks it up for that registry only, without a restart.
+
+> [Full page: Use CA certificates with Docker](https://docs.docker.com/engine/network/ca-certs/)
