@@ -852,6 +852,60 @@ Consequences:
 > - **Changing the storage driver (or switching to/from the containerd image store) makes all existing images and containers invisible**, because the new backend can't read the old layers. They come back if you switch back, but whatever you created in the meantime disappears instead. Push or save (`docker save`) what you need first.
 > - Docker Desktop and rootless mode manage this themselves: don't change the driver there.
 
-On Linux, the classic driver is set in `/etc/docker/daemon.json` (`"storage-driver": "overlay2"`), and the containerd image store with `"features": {"containerd-snapshotter": true}`, followed by `sudo systemctl restart docker`.
+### Selecting a storage driver
+
+**Short answer: keep the default.** On a fresh Engine 29+ install that's the containerd image store; on a classic setup it's `overlay2`. Change only if you have a specific need, and test with your real workload on equivalent hardware.
+
+How Docker picks the driver:
+
+- If none is configured, Docker chooses automatically from a **priority list**, keeping the first driver that works with your kernel and the filesystem under `/var/lib/docker`.
+- You can force one in `/etc/docker/daemon.json`. If that driver isn't supported by the kernel or the filesystem, **the daemon refuses to start**.
+
+What each driver needs underneath (the **backing filesystem**, i.e. the filesystem of `/var/lib/docker`):
+
+| Driver | Supported backing filesystems |
+|---|---|
+| `overlay2` (and containerd `overlayfs`) | `ext4`, `xfs` **with `ftype=1`**, `btrfs`… |
+| `fuse-overlayfs` | Any |
+| `btrfs` | `btrfs` only |
+| `zfs` | `zfs` only |
+| `vfs` | Any |
+
+Recommended classic driver per distribution: **`overlay2` everywhere** (Ubuntu, Debian, RHEL/Rocky/CentOS, Fedora, SLES). Alternatives such as `zfs` or `vfs` work, but at your own risk: Docker gives lower priority to issues with non-recommended drivers.
+
+How to choose when you do need something else:
+
+| Need | Choice | Trade-off |
+|---|---|---|
+| General use, maximum stability | `overlay2` / containerd | Works on file level: a modified file is copied whole, so the writable layer can grow under heavy writes |
+| Write-heavy containers, snapshots | `btrfs` or `zfs` | Work on block level (only changed blocks are copied), but use more memory and need that filesystem set up and maintained. Still slower than a volume |
+| Many containers on a dense host (PaaS) | `zfs` | Same as above |
+| No CoW filesystem available, debugging | `vfs` | Full copy of the image per container: never in production |
+| Shared SAN/NAS storage | Depends | Follow the storage vendor's best practices |
+
+```bash
+# Check the current driver and its backing filesystem
+docker info | grep -A3 'Storage Driver'          # Storage Driver: overlay2 / Backing Filesystem: xfs
+xfs_info /var/lib/docker | grep ftype            # must be ftype=1 for overlay2 (Rocky 9: XFS by default)
+df -T /var/lib/docker                            # filesystem type under /var/lib/docker
+```
+
+Set it in `/etc/docker/daemon.json`, with **one** of these two options:
+
+```json
+{ "storage-driver": "overlay2" }
+```
+
+```json
+{ "features": { "containerd-snapshotter": true } }
+```
+
+```bash
+sudo systemctl restart docker
+docker info -f '{{ .Driver }}'                   # check it took effect
+```
+
+> [!CAUTION]
+> Re-read the warning above before restarting: after a driver change, **existing images and containers disappear from `docker images` / `docker ps -a`** until you switch back. On Docker Desktop and in rootless mode, this setting isn't supported or the table above doesn't apply.
 
 > [Full page: Storage drivers](https://docs.docker.com/engine/storage/drivers/) · [Select a storage driver](https://docs.docker.com/engine/storage/drivers/select-storage-driver/)
