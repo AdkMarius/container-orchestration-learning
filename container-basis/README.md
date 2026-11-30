@@ -346,3 +346,512 @@ docker rm -f test
 docker image prune                               # remove dangling images
 docker system df                                 # disk usage
 ```
+
+## Storage
+
+Docker storage covers two different concepts:
+
+- Container data persistence: How to store application data outside containers using volumes, bind mounts, and tmpfs mounts. This data persists independently of container lifecycle.
+- Daemon storage backends (containerd image store and storage drivers): How the daemon stores image layers and container writable layers on disk.
+
+### Container layer basics
+
+By default all files created inside a container are stored on a writable container layer that sits on top of the read-only, immutable image layers.
+
+Data written to the container layer doesn't persist when the container is destroyed. This means that it can be difficult to get the data out of the container if another process needs it.
+
+The writable layer is unique per container. You can't easily extract the data from the writeable layer to the host, or to another container.
+
+### Storage mount options
+
+Docker supports the following types of storage mounts for storing data outside of the writable layer of the container:
+
+- Volume mounts
+- Bind mounts
+- tmpfs mounts
+- Image mounts
+- Named pipes
+
+#### Volume mounts
+
+Volumes are persistent storage mechanisms managed by the Docker daemon. They retain data even after the containers using them are removed. Volume data is stored on the filesystem on the host, but in order to interact with the data in the volume, you must mount the volume to a container. Directly accessing or interacting with the volume data is unsupported, undefined behavior, and may result in the volume or its data breaking in unexpected ways.
+
+Volumes are ideal for performance-critical data processing and long-term storage needs. Since the storage location is managed on the daemon host, volumes provide the same raw file performance as accessing the host filesystem directly.
+
+Volume can be created explicitly using the `docker volume create` command, or Docker can create a volume during container or service creation.
+
+Volumes are a good choice for the following use cases:
+
+- Volumes are easier to back up or migrate than bind mounts.
+- You can manage volumes using Docker CLI commands or the Docker API.
+- Volumes work on both Linux and Windows containers.
+- Volumes can be more safely shared among multiple containers.
+- New volumes can have their content pre-populated by a container or build.
+- When your application requires high-performance I/O.
+
+Volumes use `rprivate (recursive private) bind propagation`, and bind propagation isn't configurable for volumes.
+
+- **Named vs anonymous**: a named volume (`mydata:/data`) is reused by name. An anonymous one (`-v /data`) gets a random ID, is never reused automatically, and is deleted with the container only if it was started with `--rm`.
+- **Lifecycle**: removing a container never removes its named volumes. Clean them up with `docker volume rm` or `docker volume prune`.
+- **Missing volume**: if it doesn't exist, Docker creates it empty, with `-v` or `--mount`.
+- **Pre-population**: an **empty** volume mounted on a directory that already has files (e.g. `/usr/share/nginx/html`) gets those files copied into it, unless you set `volume-nocopy`. A **non-empty** volume hides what the image had at that path.
+- **`-v` vs `--mount`**: same result, but `--mount` is explicit (`key=value`, any order) and is **required** for driver options (`volume-opt`), mounting a subdirectory (`volume-subpath`) and Swarm services.
+- **Read-only**: `:ro` with `-v`, `readonly` with `--mount`. The same volume can be read-write in one container and read-only in another.
+- **Drivers**: `local` by default. The `local` driver can also mount NFS/CIFS, and plugins add other backends (SFTP, S3…) without changing the app.
+
+```bash
+# Manage
+docker volume create mydata
+docker volume ls
+docker volume inspect mydata                     # "Mountpoint": /var/lib/docker/volumes/mydata/_data
+docker volume rm mydata
+docker volume prune                              # remove all unused volumes
+
+# Mount (both lines are equivalent)
+docker run -d --name web -v nginx-vol:/usr/share/nginx/html nginx
+docker run -d --name web --mount type=volume,src=nginx-vol,dst=/usr/share/nginx/html nginx
+
+# Read-only
+docker run -d -v nginx-vol:/usr/share/nginx/html:ro nginx
+docker run -d --mount src=nginx-vol,dst=/usr/share/nginx/html,readonly nginx
+
+# Subdirectory of a volume (must already exist)
+docker run --rm --mount src=logs,dst=/logs alpine mkdir -p /logs/app1
+docker run -d --mount src=logs,dst=/var/log/app1,volume-subpath=app1 app1
+
+# Anonymous volume removed on exit, named one kept
+docker run --rm -v /foo -v awesome:/bar busybox top
+
+# Backup a volume to a tar in the current directory, then restore it
+docker run --rm --volumes-from dbstore -v $(pwd):/backup ubuntu tar cvf /backup/backup.tar /dbdata
+docker run --rm --volumes-from dbstore2 -v $(pwd):/backup ubuntu bash -c "cd /dbdata && tar xvf /backup/backup.tar --strip 1"
+```
+
+In Compose, declare the volume at the top level. `docker compose up` creates it once and reuses it afterwards. Use `external: true` for a volume created outside Compose.
+
+```yaml
+services:
+  frontend:
+    image: node:lts
+    volumes:
+      - myapp:/home/node/app
+volumes:
+  myapp:
+    # external: true
+```
+
+> [Full page: Volumes](https://docs.docker.com/engine/storage/volumes/)
+
+#### Bind mounts
+
+Bind mounts create a direct link between a host system path and a container, allowing access to files or directories stored anywhere on the host. Since they aren't isolated by Docker, both non-Docker processes on the host and container processes can modify the mounted files simultaneously.
+
+Use bind mounts when you need to be able to access files from both the container and the host.
+
+Bind mounts are appropriate for the following types of use case:
+
+- Sharing source code or build artifacts between a development environment on the Docker host and a container.
+
+- When you want to create or generate files in a container and persist the files onto the host's filesystem.
+
+- Sharing configuration files from the host machine to containers. This is how Docker provides DNS resolution to containers by default, by mounting /etc/resolv.conf from the host machine into each container.
+
+Bind mounts are also available for builds: you can bind mount source code from the host into the build container to test, lint, or compile a project.
+
+- **Bind mount vs volume**: a bind mount uses **any path you choose** on the host; a volume lives in Docker's own area (`/var/lib/docker/volumes`) and is managed by Docker. Use a bind mount when you edit files on the host (source code, config); use a volume for app data (databases).
+- **Missing host path**, the main difference between the two syntaxes:
+  - `-v` silently **creates it as an empty directory** (owned by root). A typo in the path gives you an empty mount instead of an error.
+  - `--mount` **fails** with `bind source path does not exist`, unless you add `bind-create-src`.
+- **Hides the container's content**: mounting over a non-empty directory hides what the image had there, and nothing is copied (unlike an empty volume). Mounting over the wrong path (e.g. `/usr`) can break the container.
+- **Read-write on the host by default**: the container can modify or delete host files, as root. Add `ro` / `readonly` unless the container really needs to write.
+- **Read-only is recursive** on kernel ≥ 5.12; control sub-mounts with `bind-recursive=enabled|disabled|writable|readonly` (`--mount` only).
+- **Paths are on the daemon's host**, not the client: with a remote daemon, or from your laptop to the VM, the path must exist on the machine running `dockerd`.
+- **Less portable**: the container depends on the host's directory layout.
+- **Propagation**: decides whether *new mounts* inside the bind path are seen on the other side (see below). The default is fine for almost everything.
+
+> [!WARNING]
+> **SELinux (Rocky / RHEL / Fedora, so the lab VM):** with SELinux enforcing, the container gets `Permission denied` on bind-mounted files. Add a label with `-v` (`--mount` can't do it):
+> - `:z` = content shared between several containers
+> - `:Z` = content private to this container
+>
+> This **relabels the files on the host**. Never use it on system directories (`/home`, `/usr`, `/etc`…), as it can make the host unusable.
+
+###### Bind propagation
+
+Propagation is about **mounts, not files**. Files in a bind mount are always shared: it's the same directory on disk. But each container has its own **mount namespace** (its own list of mount points), so if something is **mounted** inside the bind path *after* the container started (a USB disk, an NFS share, a tmpfs), propagation decides whether the other side sees it.
+
+| Mode | New mount on the **host** → visible in the container? | New mount in the **container** → visible on the host? |
+|---|---|---|
+| `private` (default) | No | No |
+| `slave` | Yes | No |
+| `shared` | Yes | Yes |
+
+The `r` prefix (`rprivate`, `rslave`, `rshared`) makes it **recursive**: the rule also applies to mounts that already exist deeper in the directory. The default is `rprivate`. It can only be changed for bind mounts, on Linux.
+
+**Example:** `/mnt/data` is bind-mounted on `/data`, then a disk is mounted on the host at `/mnt/data/usb`. With `rprivate`, the container sees an empty `/data/usb`. With `rslave`, it sees the disk's content.
+
+**When you need it:** almost only for containers whose job is about mounts. Monitoring agents (node-exporter, cAdvisor) use `rslave` to see disks the host mounts later. Storage plugins (Kubernetes CSI, NFS/FUSE helpers) use `rshared` so the host can use what they mount. `rshared` lets a container change the host's mounts, which is why it isn't the default.
+
+```bash
+# Try it: a mount made on the host after start is visible with rslave, not with the default
+mkdir -p /tmp/src
+docker run -d --name prop -v /tmp/src:/data:rslave alpine sleep 1d
+sudo mkdir /tmp/src/sub && sudo mount -t tmpfs tmpfs /tmp/src/sub && sudo touch /tmp/src/sub/hello
+docker exec prop ls /data/sub                    # rslave → hello | without :rslave → empty
+sudo umount /tmp/src/sub && docker rm -f prop
+```
+
+```bash
+# Mount the current directory (both lines are equivalent)
+docker run -d --name dev -v "$(pwd)":/app nginx
+docker run -d --name dev --mount type=bind,src="$(pwd)",dst=/app nginx
+
+# Read-only
+docker run -d -v "$(pwd)"/config:/etc/myapp:ro myapp
+docker run -d --mount type=bind,src="$(pwd)"/config,dst=/etc/myapp,readonly myapp
+
+# --mount fails if the path is missing, unless you allow creating it
+docker run --rm --mount type=bind,src=/srv/mydir,dst=/mnt,bind-create-src alpine ls /mnt
+
+# SELinux label (needed on the Rocky VM)
+docker run -d -v "$(pwd)"/site:/usr/share/nginx/html:ro,z -p 8080:80 nginx
+
+# Check how it is mounted ("Type": "bind", "RW": false for read-only)
+docker inspect -f '{{json .Mounts}}' dev
+```
+
+In Compose, relative paths are resolved from the `compose.yaml` directory (both syntaxes are explained in [Mounts in Compose](#mounts-in-compose-short-vs-long-syntax)):
+
+```yaml
+services:
+  frontend:
+    image: node:lts
+    volumes:
+      - ./static:/opt/app/static:ro        # short syntax
+      - type: bind                         # long syntax
+        source: ./config
+        target: /opt/app/config
+        read_only: true
+```
+
+> [Full page: Bind mounts](https://docs.docker.com/engine/storage/bind-mounts/)
+
+#### Mounts in Compose: short vs long syntax
+
+Every mount of a service goes in its `volumes:` list, whatever its type (volume, bind, tmpfs). It can be written in two ways, the Compose equivalents of `-v` and `--mount`.
+
+##### Short syntax: `[SOURCE:]TARGET[:MODE]`
+
+```yaml
+volumes:
+  - db_data:/var/lib/mysql            # SOURCE is a name       → named volume
+  - ./src:/app                        # SOURCE starts with . / → bind mount
+  - /etc/localtime:/etc/localtime:ro  # MODE: ro, rw (default), z, Z (SELinux)
+  - /tmp/cache                        # no SOURCE              → anonymous volume
+```
+
+- The **first character of SOURCE** decides the type: `.` or `/` (or `~`) = bind mount, otherwise = named volume.
+- A missing host path is **created silently** as an empty directory, like `-v`.
+- Use it for everyday mounts: it's short, readable, and covers most cases.
+
+##### Long syntax: one key per option
+
+```yaml
+volumes:
+  - type: bind                        # volume | bind | tmpfs | image | npipe
+    source: ./config
+    target: /etc/myapp
+    read_only: true
+    bind:
+      create_host_path: false         # fail if ./config is missing (like --mount)
+      selinux: z
+      propagation: rslave
+  - type: volume
+    source: logs
+    target: /var/log/app
+    volume:
+      subpath: app1                   # mount only a subdirectory of the volume
+      nocopy: true                    # don't copy the image's files into an empty volume
+  - type: tmpfs
+    target: /tmp
+    tmpfs:
+      size: 64m                       # tmpfs size limit: long syntax only
+```
+
+Use it when you need an option the short syntax can't express (`subpath`, `nocopy`, `propagation`, `create_host_path`, tmpfs `size`), or when you want the type to be explicit. In practice: short by default, long when you need an option. Both can be mixed in the same list.
+
+##### The top-level `volumes:` section
+
+The `volumes:` at the root of the file (at the same level as `services:`) **declares named volumes**, the storage Docker creates and manages. A service's `volumes:` only **uses** mounts.
+
+| Mount used by a service | Declare it at the top level? |
+|---|---|
+| Named volume (`db_data:/var/lib/mysql`) | **Yes**, otherwise: `service "db" refers to undefined volume db_data` |
+| Bind mount (`./src:/app`) | No, the host path is not managed by Docker |
+| Anonymous volume (`/tmp/cache`) | No |
+| tmpfs | No |
+
+When to use a named volume:
+
+- **Persistent app data** (databases, uploads): it survives `docker compose down` and is only deleted by `docker compose down -v`.
+- **Sharing data between services**: several services mount the same volume name.
+- **Reusing a volume created outside Compose**: `external: true`. Compose won't create or delete it, and fails if it doesn't exist.
+- **Fixed name**: Compose prefixes volumes with the project name (`myproject_db_data`); `name:` sets the exact name.
+- **Driver / options**: `driver` and `driver_opts` (e.g. an NFS share).
+
+```yaml
+services:
+  db:
+    image: mysql:8.4
+    volumes:
+      - db_data:/var/lib/mysql                              # named volume → declared below
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro  # bind mount   → nothing to declare
+  backup:
+    image: alpine
+    volumes:
+      - db_data:/backup/db:ro                               # same volume, shared read-only
+      - shared_assets:/assets                               # volume created outside Compose
+
+volumes:
+  db_data:                          # empty = default local driver, name "<project>_db_data"
+  shared_assets:
+    external: true                  # created beforehand with: docker volume create shared_assets
+```
+
+Rule of thumb: **if the left side of `:` starts with `.` or `/`, it's a bind mount; otherwise it's a volume name and must be listed under the top-level `volumes:`.**
+
+> [Compose file reference: services.volumes](https://docs.docker.com/reference/compose-file/services/#volumes) · [top-level volumes](https://docs.docker.com/reference/compose-file/volumes/)
+
+#### tmpfs mounts
+
+A tmpfs mount stores files directly in the host machine's memory, ensuring the data is not written to disk. This storage is ephemeral: the data is lost when the container is stopped or restarted, or when the host is rebooted. tmpfs mounts do not persist data either on the Docker host or within the container's filesystem.
+
+These mounts are suitable for scenarios requiring temporary, in-memory storage, such as caching intermediate data, handling sensitive information like credentials, or reducing disk I/O. Use tmpfs mounts only when the data does not need to persist beyond the current container session.
+
+- **In RAM, never persisted**: the content disappears when the container stops. Nothing is written to the container's layer or to the host's disk, except that the kernel **can swap it out**, so don't count on tmpfs alone to keep secrets off the disk.
+- **Linux only**, and **can't be shared** between containers (unlike volumes and bind mounts). There is no source: only a target path.
+- **Counts against the container's memory limit** (`--memory`): filling a tmpfs can get the container OOM-killed. A big `size` does not raise the memory limit.
+- **Default size**: no limit set = up to **50% of the host's RAM**. Always set a size.
+- **Default mode**: `1777` (everyone can write, like `/tmp`).
+- **Hides the container's content**: like a bind mount, it hides whatever the image had at that path.
+- **Typical uses**: `/tmp` and caches of a read-only container (`--read-only`), session files, temporary secrets, heavy temporary I/O.
+
+| | `--tmpfs` | `--mount type=tmpfs` |
+|---|---|---|
+| Syntax | `--tmpfs /path[:opt,opt...]` | `--mount type=tmpfs,dst=/path[,key=value...]` |
+| Size | `size=64m` (units accepted) | `tmpfs-size=67108864` (bytes) |
+| Mode | `mode=1770` | `tmpfs-mode=1770` |
+| Other options | Many Linux mount flags: `ro`, `noexec`, `nosuid`, `nodev`, `uid=`, `gid=`, `nr_inodes=`… | Only size and mode |
+| Swarm services | Not supported | Supported |
+
+Rule of thumb: `--tmpfs` when you need flags like `noexec` or `uid`, `--mount` for Swarm or if you prefer the explicit style.
+
+```bash
+# Simple tmpfs on /app (both lines are equivalent, run only one)
+docker run -d --name tmptest --tmpfs /app nginx
+docker run -d --name tmptest --mount type=tmpfs,dst=/app nginx
+
+# With size, mode and security flags
+docker run -d --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777 nginx
+docker run -d --mount type=tmpfs,dst=/tmp,tmpfs-size=67108864,tmpfs-mode=1777 nginx
+
+# Read-only container + writable tmpfs where the app needs to write
+docker run -d --read-only --tmpfs /tmp:size=64m --tmpfs /var/cache/nginx --tmpfs /var/run nginx
+
+# Check
+docker inspect -f '{{json .Mounts}}' tmptest       # --mount: "Type":"tmpfs"
+docker inspect -f '{{json .HostConfig.Tmpfs}}' tmptest   # --tmpfs: {"/app":""}
+docker exec tmptest df -h /app                    # filesystem "tmpfs", size limit
+```
+
+In Compose, use the service's `tmpfs:` key (short) or a `type: tmpfs` mount (long, see [Mounts in Compose](#mounts-in-compose-short-vs-long-syntax)):
+
+```yaml
+services:
+  web:
+    image: nginx
+    read_only: true
+    tmpfs:
+      - /var/run                       # short: path only
+      - /tmp:size=64m,mode=1777
+    volumes:
+      - type: tmpfs                    # long syntax
+        target: /var/cache/nginx
+        tmpfs:
+          size: 67108864               # bytes
+```
+
+> [Full page: tmpfs mounts](https://docs.docker.com/engine/storage/tmpfs/)
+
+#### Image mounts
+
+An image mount makes the contents of another image available inside a container at a path you choose. The mounted image is read-only and isn't part of the container's own image, so you can bring in tools or assets from one image without rebuilding another.
+
+Use image mounts when you need to consume files packaged as an image, such as mounting a tool-rich image to debug a minimal container, or sharing read-only assets across containers running different images. Image mounts require the containerd image store.
+
+Image mounts are appropriate for the following types of use case:
+
+- Debugging a minimal or hardened image that doesn't include a shell or common utilities. You can mount a tool-rich image, such as busybox, into the running container's namespace and run those tools without changing the original image. For a worked example, see Debug with Docker Hardened Images .
+
+- Sharing read-only assets, such as datasets, models, or static content, that are distributed as an image and consumed by containers running a different image.
+
+- Keeping application images small by packaging optional tooling in a separate image and mounting it only when needed.
+
+- **What it does**: the filesystem of a *second* image appears at a path of your choice inside the container. Nothing is copied into the container's image or layer.
+- **Requires the containerd image store** (default on fresh installs of Engine 29+, see [Docker Deamon : Container runtimes](#docker-deamon--container-runtimes)). With the legacy `overlay2` driver, image mounts are not available. Check with `docker info -f '{{ .Driver }}'`: `overlayfs` = containerd store, `overlay2` = legacy.
+- **Always read-only**: the container can't write to it, and there's no `readonly` option to set.
+- **`--mount` only**: there is **no `-v` equivalent**.
+- **The source image must exist locally**: Docker doesn't pull it for you (`No such image: ...`). Run `docker pull` first.
+- **Binaries must be compatible**: a dynamically linked binary needs the right libc in the *container*. A glibc tool (from `ubuntu`, `debian`) won't run in an Alpine (musl) container. Static binaries (e.g. `busybox:musl` in Alpine) or data-only images avoid the problem.
+- **Hides the container's content** at the target path, like other mounts.
+
+| Option | Meaning |
+|---|---|
+| `type=image` | Image mount |
+| `source` / `src` | Image reference (`busybox`, `busybox:musl`…), must exist locally |
+| `destination` / `dst` / `target` | Absolute path in the container |
+| `image-subpath` | Mount only a directory of the image instead of its root (e.g. `bin`) |
+
+```bash
+# Mount busybox's tools into a container that has no debug tools
+docker pull busybox:musl
+docker run -d -it --name imgtest --mount type=image,src=busybox:musl,dst=/dbg alpine
+docker exec imgtest /dbg/bin/echo "hello from busybox"
+
+# Mount only the /bin directory of the image
+docker run -d -it --name imgsub --mount type=image,src=busybox,dst=/tools,image-subpath=bin alpine
+
+# Check: "Type":"image", "RW":false
+docker inspect imgtest --format '{{ json .Mounts }}'
+
+docker rm -fv imgtest imgsub
+```
+
+In Compose, only the long syntax works (`image.subpath` needs Compose ≥ 2.35):
+
+```yaml
+services:
+  app:
+    image: alpine
+    volumes:
+      - type: image
+        source: busybox
+        target: /tools
+        image:
+          subpath: bin                 # optional
+```
+
+> [Full page: Image mounts](https://docs.docker.com/engine/storage/image-mounts/)
+
+#### Named pipes
+
+Named pipes can be used for communication between the Docker host and a container. Common use case is to run a third-party tool inside of a container and connect to the Docker Engine API using a named pipe.
+
+## Storage Drivers
+
+A **storage driver** is the part of the daemon that stores **image layers** and each container's **writable layer** on disk, and stacks them into the single filesystem the container sees.
+
+> [!WARNING]
+> **This changed in Docker Engine 29.0.** On a **fresh install**, Docker uses the **containerd image store**: layers are handled by containerd **snapshotters** (`overlayfs` snapshotter) instead of Docker's classic storage drivers (`overlay2`). An **upgraded** install keeps `overlay2` until you migrate. The concepts below (layers, writable layer, copy-on-write) are the same in both cases; only where and how the files are stored on disk differs.
+>
+> ```bash
+> docker info -f '{{ .Driver }}'     # overlayfs = containerd image store | overlay2 = classic driver
+> docker info | grep -A3 'Storage Driver'
+> ```
+
+### Storage drivers versus Docker volumes
+
+| | Writable layer (storage driver) | Volume / bind mount |
+|---|---|---|
+| Lifetime | Deleted with the container | Independent of the container |
+| Write performance | Slower than native (copy-on-write) | Native filesystem speed |
+| Sharing between containers | No | Yes |
+| Good for | Small temporary runtime files | Databases, logs, uploads, anything write-heavy or that must survive |
+
+**Rule:** never let an app write a lot of data into its container layer. Put that path on a volume.
+
+### Images and layers
+
+An image is a **stack of read-only layers**. Each Dockerfile instruction that **changes the filesystem** (`FROM`, `COPY`, `ADD`, `RUN`) creates a layer. Instructions that only set metadata (`LABEL`, `CMD`, `ENV`, `EXPOSE`…) don't.
+
+```dockerfile
+FROM ubuntu:22.04                # layer 1: base image
+LABEL org.opencontainers.image.authors="org@example.com"   # metadata, no layer
+COPY . /app                      # layer 2
+RUN make /app                    # layer 3
+RUN rm -r $HOME/.cache           # layer 4: hides the files, does NOT shrink the image
+CMD python /app/app.py           # metadata, no layer
+```
+
+> [!IMPORTANT]
+> Deleting a file in a later layer only **hides** it: the file is still stored in the earlier layer, so the image is no smaller. Create and delete temporary files **in the same `RUN`** (`RUN make /app && rm -r $HOME/.cache`), or use a multi-stage build.
+
+When a container starts, Docker adds a thin **writable layer** on top:
+
+```
+┌──────────────────────────────┐
+│ Container layer (read-write) │  ← unique per container, deleted with it
+├──────────────────────────────┤
+│ RUN rm -r $HOME/.cache       │
+│ RUN make /app                │  ← image layers (read-only)
+│ COPY . /app                  │    shared by every container
+│ ubuntu:22.04                 │    and every image that uses them
+└──────────────────────────────┘
+```
+
+- **Image = read-only layers. Container = image + one writable layer.** That's the only difference.
+- **Layers are shared**: 10 containers from the same image store the image once. Two images built `FROM` the same base share the base's layers on disk, and on push/pull.
+
+```bash
+docker image history nginx                                     # one line per layer (with its size)
+docker image inspect -f '{{json .RootFS.Layers}}' nginx        # layer digests: identical = shared
+```
+
+### Container size on disk
+
+```bash
+docker ps --size          # or -s
+# SIZE: 5B (virtual 7.75MB)
+```
+
+- **size**: data in the container's **writable layer** only.
+- **virtual**: image layers + writable layer. Containers from the same image share the image, so **don't add up virtual sizes**.
+- Not included: logs, volumes, bind mounts, container config files.
+- Overall view: `docker system df` (and `docker system df -v` per image/container/volume).
+
+### Copy-on-write (CoW)
+
+Image layers are never modified. When a container **reads** a file, it reads it directly from the lowest layer that has it, with no copy. The first time it **modifies** a file that belongs to an image layer:
+
+1. The driver searches the layers from top to bottom for the file.
+2. **copy_up**: it copies the *whole* file into the writable layer.
+3. The write goes to that copy, which now hides the original.
+
+**Deleting** a file from an image layer doesn't free anything either: the driver adds a *whiteout* marker in the writable layer that hides it.
+
+Consequences:
+
+- **Fast start, little disk**: starting a container only creates an empty writable layer.
+- **First write is expensive**: modifying 1 byte of a 1 GB file copies 1 GB. Even a metadata change (`chmod`, `chown`) can trigger a copy_up. The cost is paid once per file.
+- **Bad for write-heavy apps** (databases): use a volume, which bypasses CoW entirely.
+- Many layers and deep directory trees make lookups and copy_up slower.
+
+### Available drivers
+
+| Driver | Status | When to use |
+|---|---|---|
+| containerd snapshotters (`overlayfs`) | **Default on fresh installs since Engine 29.0** | Default; needed for multi-platform images, attestations, image mounts, lazy pulling |
+| `overlay2` | Classic default (before 29.0 / upgraded installs) | Most compatible and stable classic driver, no setup needed. Backing filesystem: `ext4`, or `xfs` with `ftype=1` |
+| `fuse-overlayfs` | Niche | Rootless Docker on kernels older than 5.11 only |
+| `btrfs`, `zfs` | Advanced | Snapshots and block-level CoW, but need that filesystem under `/var/lib/docker` and more maintenance |
+| `vfs` | Testing only | No CoW: each container gets a full copy of the image. Slow and huge |
+| `windowsfilter` | Windows only | The only driver on Windows hosts |
+
+> [!WARNING]
+> - **`aufs`, `devicemapper` and the legacy `overlay` (v1) drivers have been removed** from Docker Engine. Old tutorials using them no longer work; use `overlay2` or the containerd image store.
+> - **Changing the storage driver (or switching to/from the containerd image store) makes all existing images and containers invisible**, because the new backend can't read the old layers. They come back if you switch back, but whatever you created in the meantime disappears instead. Push or save (`docker save`) what you need first.
+> - Docker Desktop and rootless mode manage this themselves: don't change the driver there.
+
+On Linux, the classic driver is set in `/etc/docker/daemon.json` (`"storage-driver": "overlay2"`), and the containerd image store with `"features": {"containerd-snapshotter": true}`, followed by `sudo systemctl restart docker`.
+
+> [Full page: Storage drivers](https://docs.docker.com/engine/storage/drivers/) · [Select a storage driver](https://docs.docker.com/engine/storage/drivers/select-storage-driver/)
